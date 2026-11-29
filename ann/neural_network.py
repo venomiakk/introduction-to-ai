@@ -35,7 +35,6 @@ class ArtificialNeuralNetwork:
         ]
 
     def forward(self, X, cache=True):
-        """Runs a forward pass through all layers, returns class probabilities."""
         out = X
         for layer in self.layers:
             out = layer.forward(out, cache=cache)
@@ -43,15 +42,15 @@ class ArtificialNeuralNetwork:
 
     @staticmethod
     def compute_loss(Y_true_onehot, Y_pred):
-        """Computes categorical cross-entropy loss averaged over all samples."""
+        """categorical cross-entropy loss averaged over all samples."""
         eps = 1e-15
         Y_pred_clipped = np.clip(Y_pred, eps, 1.0)
         return float(-np.mean(np.sum(Y_true_onehot * np.log(Y_pred_clipped), axis=1)))
 
     def backward(self, Y_true_onehot, Y_pred):
-        """Backpropagates categorical cross-entropy loss through all layers."""
+        """backpropagates categorical cross-entropy loss through all layers."""
         n_samples = Y_true_onehot.shape[0]
-        # Combined derivative of Categorical Cross-Entropy + Softmax with respect to Z_out
+        # combined derivative of Categorical Cross-Entropy + Softmax with respect to Z_out
         dZ_out = (Y_pred - Y_true_onehot) / n_samples
 
         grad = self.layers[-1].backward(dZ_out, is_output_delta=True)
@@ -64,7 +63,7 @@ class ArtificialNeuralNetwork:
             layer.update(self.learning_rate)
 
     def predict_proba(self, X):
-        """Returns predicted class probability distributions without mutating layer caches."""
+        """predicted class probability distributions"""
         return self.forward(X, cache=False)
 
     def predict(self, X):

@@ -38,7 +38,6 @@ class DenseLayer:
         return softmax(Z)
 
     def forward(self, X, cache=True):
-        """Computes layer output A = activation(X @ W + b)."""
         Z = X @ self.W + self.b
         A = self._activate(Z)
         if cache:
@@ -48,11 +47,8 @@ class DenseLayer:
         return A
 
     def backward(self, d_out, is_output_delta=False):
-        """Computes gradients dW, db and returns gradient dX for the previous layer.
-
-        Args:
-            d_out: Gradient flowing from the next layer (dA for hidden ReLU layers,
-                   or pre-computed dZ = (Y_hat - Y) / N for the Softmax output layer).
+        """
+            d_out: gradient flowing from the next layer
             is_output_delta: True when d_out is already dZ (Softmax + Cross-Entropy).
         """
         if is_output_delta:
@@ -66,6 +62,5 @@ class DenseLayer:
         return dX
 
     def update(self, learning_rate):
-        """gradient descent update"""
         self.W -= learning_rate * self.dW
         self.b -= learning_rate * self.db

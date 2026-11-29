@@ -31,11 +31,7 @@ def compute_classification_metrics(cm, class_names):
 
 
 def numerical_gradient_check(model, X, Y_onehot, eps=1e-5):
-    """Verifies analytical backpropagation gradients against centered finite differences.
 
-    Returns:
-        max_rel_error: float maximum relative error across all weights and biases.
-    """
     Y_pred = model.forward(X, cache=True)
     model.backward(Y_onehot, Y_pred)
 
