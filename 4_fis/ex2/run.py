@@ -171,13 +171,14 @@ def enter_bay_fuzzy(
     inside_dist: float,
     side_thresh: float = 1.5,
     wait_front_clear: bool = False,
+    wait_en_clear: bool = False,
     label: str = "bay",
 ):
     """
     Drive into a gap between two flanking cars using BayEntryFuzzyController.
     Uses active centering inside the bay, a 3-sample median filter on the rear-side
-    clearance to ignore wheel-well spikes, optional front-clearance check for full
-    bay depth, and an overshoot guard for open-backed bays.
+    clearance to ignore wheel-well spikes, optional clearance checks for full depth,
+    and an overshoot guard for open-backed perpendicular bays.
     """
     print(f"  Entering {label} with BayEntryFuzzyController (inside_dist={inside_dist:.2f}m)...")
     bay_ctrl = BayEntryFuzzyController(max_dist=MAX_DIST, inside_dist=inside_dist)
@@ -202,17 +203,21 @@ def enter_bay_fuzzy(
         overshot = False
         if front_side_dist < inside_dist + 0.25:
             entered_bay = True
-        elif entered_bay and front_side_dist >= 2.5:
-            # Safety guard: nose exited an open-backed bay -> force fuzzy STOP
+        elif wait_front_clear and entered_bay and front_side_dist >= 2.5:
+            # Safety guard for open-backed perpendicular bay: nose exited -> force fuzzy STOP
             rear_side_dist = 0.0
             overshot = True
 
-        # For the perpendicular bay, keep creeping slowly via FIS until both front cones
-        # (NE & NW) clear the front bumpers of the flanking cars so the tank sits fully on the spot.
-        front_cleared = s["NE"] >= 3.0 and s["NW"] >= 3.0
+        # Keep creeping slowly via FIS until the tank reaches full depth on the marked spot:
+        # - Left perpendicular bay: both front cones (NE & NW) clear the flanking cars' front bumpers.
+        # - Right parallel gap: front-right sensor (EN) clears the far-right edge of the lower car.
         fis_rear_dist = rear_side_dist
-        if wait_front_clear and not overshot and rear_side_dist <= inside_dist + 0.15 and not front_cleared:
-            fis_rear_dist = inside_dist + 0.25
+        if wait_front_clear and not overshot and rear_side_dist <= inside_dist + 0.15:
+            if not (s["NE"] >= 3.0 and s["NW"] >= 3.0):
+                fis_rear_dist = inside_dist + 0.25
+        elif wait_en_clear and rear_side_dist <= inside_dist + 0.15:
+            if s["EN"] < 2.0:
+                fis_rear_dist = inside_dist + 0.35
 
         left_dist, right_dist = _select_lateral_pair(s, side_thresh=side_thresh)
         fwd, steer = bay_ctrl.compute(left_dist, right_dist, front_side_dist, fis_rear_dist)
@@ -315,46 +320,50 @@ def park_left(clientID, tank: Tank, handles: dict[str, int]):
 
 def step2_enter_right_gap(clientID, tank: Tank, handles: dict[str, int]):
     """
-    Step 2 (100% fuzzy): Turn right toward the right parallel gap using
-    TurnAlignFuzzyController, then enter the gap with BayEntryFuzzyController.
+    Step 2 (100% fuzzy): Turn right ~90 deg into the right parallel gap using
+    TurnAlignFuzzyController (wait until NW sweeps past the upper-right car R3
+    and opens back into the East gap: NW < 2.2 then NW >= 3.5), then drive into
+    the gap with BayEntryFuzzyController.
     """
-    print("\n[Step 2] Turning right and entering the right parallel gap...")
+    print("\n[Step 2] Turning right 90 deg and entering the right parallel gap...")
     turn_ctrl = TurnAlignFuzzyController()
     saw_nw_car = False
-    cleared_front = False
+    facing_gap = False
     aligned_ticks = 0
 
     t0 = time.time()
     while time.time() - t0 < 20.0:
         s = read_sensors(clientID, handles)
 
-        if not cleared_front:
-            if s["NW"] < 2.8:
+        if not facing_gap:
+            if s["NW"] < 2.2:
                 saw_nw_car = True
-            turn_cmd = turn_ctrl.compute(0.0, 2.5)
-            action, _ = apply_turn_cmd(tank, turn_cmd)
-            print(f"  turn_R | {format_sensors(s)} -> {action}")
-            if saw_nw_car and (s["NW"] >= 2.6 or s["NE"] < 2.6):
-                cleared_front = True
-                print("  -> Facing the right gap! Fine-aligning NW ~= NE...")
+            if saw_nw_car and s["NW"] >= 3.5:
+                facing_gap = True
+            turn_cmd = turn_ctrl.compute(0.0, 0.0) if facing_gap else turn_ctrl.compute(0.0, 2.5)
         else:
-            # Facing East: NW sees upper car (left), NE sees lower car (right).
-            # If NW < NE (too far left), NW - NE < 0 -> TurnAlignFuzzyController turns right.
-            turn_cmd = turn_ctrl.compute(s["NW"], s["NE"])
-            action, is_stopped = apply_turn_cmd(tank, turn_cmd)
-            aligned_ticks = aligned_ticks + 1 if is_stopped else 0
-            print(f"  align  | NE={s['NE']:4.2f} NW={s['NW']:4.2f} (NW-NE={s['NW']-s['NE']:+5.2f}) -> {action}")
+            turn_cmd = turn_ctrl.compute(0.0, 0.0)
 
-            if aligned_ticks >= 4:
-                print("  -> Aligned straight into the right gap!")
-                break
+        action, is_stopped = apply_turn_cmd(tank, turn_cmd)
+        aligned_ticks = aligned_ticks + 1 if (facing_gap and is_stopped) else 0
+        print(
+            f"  turn_R | NE={s['NE']:4.2f} NW={s['NW']:4.2f} WN={s['WN']:4.2f} "
+            f"EN={s['EN']:4.2f} ES={s['ES']:4.2f} -> {action}"
+        )
+
+        if aligned_ticks >= 3:
+            print("  -> Tank aligned -90 deg straight into the right gap!")
+            break
 
         time.sleep(0.1)
 
     tank.stop()
     time.sleep(0.3)
 
-    enter_bay_fuzzy(clientID, tank, handles, inside_dist=1.65, side_thresh=2.0, label="right gap")
+    # Drive straight East into the wide (3m) right gap until EN clears the far-right edge of the lower car
+    enter_bay_fuzzy(
+        clientID, tank, handles, inside_dist=0.95, side_thresh=0.0, wait_en_clear=True, label="right gap"
+    )
 
 
 def step3_align_parallel(clientID, tank: Tank, handles: dict[str, int]):
@@ -367,29 +376,27 @@ def step3_align_parallel(clientID, tank: Tank, handles: dict[str, int]):
     turn_ctrl = TurnAlignFuzzyController()
     align_ctrl = ParallelAlignFuzzyController()
 
-    # 3a: Turn left in place until parallel between front car (NE/NW) and rear car (SE/SW)
+    # 3a: Turn left in place until facing North between front car R3 (NE & NW) and rear car R2 (SE)
     facing_cars = False
     aligned_ticks = 0
     t0 = time.time()
     while time.time() - t0 < 20.0:
         s = read_sensors(clientID, handles)
-        front_min = min(s["NE"], s["NW"])
-        rear_min = min(s["SE"], s["SW"])
 
         if not facing_cars:
             turn_cmd = turn_ctrl.compute(2.5, 0.0)
             action, _ = apply_turn_cmd(tank, turn_cmd)
             print(f"  turn_L | {format_sensors(s)} -> {action}")
-            if front_min < 2.6 and rear_min < 2.8:
+            if s["NE"] < 2.4 and s["NW"] < 2.4 and s["SE"] < 2.2:
                 facing_cars = True
                 print("  -> Front and rear cars detected! Straightening heading...")
         else:
             turn_cmd = turn_ctrl.compute(s["NE"], s["NW"])
-            action, is_stopped = apply_turn_cmd(tank, turn_cmd)
+            action, is_stopped = apply_turn_cmd(tank, turn_cmd, stop_tol=0.65)
             aligned_ticks = aligned_ticks + 1 if is_stopped else 0
             print(f"  head   | NE={s['NE']:4.2f} NW={s['NW']:4.2f} SE={s['SE']:4.2f} SW={s['SW']:4.2f} -> {action}")
 
-            if aligned_ticks >= 4:
+            if aligned_ticks >= 3:
                 print("  -> Tank aligned parallel to the lane!")
                 break
 
@@ -398,16 +405,16 @@ def step3_align_parallel(clientID, tank: Tank, handles: dict[str, int]):
     tank.stop()
     time.sleep(0.3)
 
-    # 3b: Center longitudinally between front and rear cars
+    # 3b: Center longitudinally between front car (NE/NW) and rear car (SE)
     stopped_ticks = 0
     t0 = time.time()
     while time.time() - t0 < 15.0:
         s = read_sensors(clientID, handles)
         front_dist = min(s["NE"], s["NW"])
-        rear_dist = min(s["SE"], s["SW"])
+        rear_dist = s["SE"] if s["SE"] < MAX_DIST else min(s["SE"], s["SW"])
         cmd = align_ctrl.compute(front_dist, rear_dist)
 
-        if abs(cmd) <= 0.35:
+        if abs(cmd) <= 0.72:
             tank.stop()
             action = "STOP"
             stopped_ticks += 1
@@ -422,7 +429,7 @@ def step3_align_parallel(clientID, tank: Tank, handles: dict[str, int]):
 
         print(f"  center | F={front_dist:4.2f} R={rear_dist:4.2f} (diff={front_dist-rear_dist:+5.2f}) -> {action}")
 
-        if stopped_ticks >= 4:
+        if stopped_ticks >= 3:
             print("\nDone! Tank parked in the right parallel spot.")
             break
         time.sleep(0.1)
