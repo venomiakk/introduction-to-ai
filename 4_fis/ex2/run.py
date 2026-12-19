@@ -18,13 +18,15 @@ from tank import Tank
 from fuzzy_controller import (
     ApproachFuzzyController,
     BayEntryFuzzyController,
+    LeftTurnFuzzyController,
     ParallelAlignFuzzyController,
-    TurnAlignFuzzyController,
+    ParallelHeadingFuzzyController,
+    RightTurnFuzzyController,
 )
 
 SENSOR_NAMES = ["NE", "NW", "SE", "SW", "EN", "ES", "WN", "WS"]
 MAX_DIST = 5.0
-LOG_PATH = os.path.join(EX2_DIR, "logs.md")
+STOP_TOL = 0.35
 
 
 class _TeeLogger:
@@ -88,8 +90,8 @@ def drive_differential(tank: Tank, forward: float, steer: float):
     tank.setVelocity()
 
 
-def apply_turn_cmd(tank: Tank, cmd: float, stop_tol: float = 0.35) -> tuple[str, bool]:
-    """Execute an in-place turn command from TurnAlignFuzzyController."""
+def apply_turn_cmd(tank: Tank, cmd: float, stop_tol: float = STOP_TOL) -> tuple[str, bool]:
+    """Execute an in-place rotation command from a fuzzy turn controller."""
     if abs(cmd) <= stop_tol:
         tank.stop()
         return "STOP", True
@@ -107,24 +109,19 @@ def apply_turn_cmd(tank: Tank, cmd: float, stop_tol: float = 0.35) -> tuple[str,
 
 def step1_approach(clientID, tank: Tank, handles: dict[str, int], target_ne: float, spot_label: str):
     """
-    Step 1 (100% fuzzy): Drive forward and smoothly decelerate to the center
-    of the target parking spot using ApproachFuzzyController.
+    Step 1: Drive forward and decelerate smoothly opposite the target spot using
+    the 2-input ApproachFuzzyController(nw_dist, ne_dist).
     """
     print(f"[Step 1] Approaching the {spot_label} spot (target NE={target_ne:.2f}m)...")
-    approach_ctrl = ApproachFuzzyController()
+    approach_ctrl = ApproachFuzzyController(target_ne=target_ne, max_dist=MAX_DIST)
     stopped_ticks = 0
-    in_gap_zone = False
 
     t0 = time.time()
     while time.time() - t0 < 20.0:
         s = read_sensors(clientID, handles)
-        if s["NW"] >= MAX_DIST and s["EN"] >= MAX_DIST:
-            in_gap_zone = True
+        cmd = approach_ctrl.compute(nw_dist=s["NW"], ne_dist=s["NE"])
 
-        dist_to_spot = max(0.0, s["NE"] - target_ne) if in_gap_zone else 3.0
-        cmd = approach_ctrl.compute(dist_to_spot)
-
-        if cmd <= 0.55:
+        if cmd <= STOP_TOL:
             tank.stop()
             action = "STOP"
             stopped_ticks += 1
@@ -133,7 +130,7 @@ def step1_approach(clientID, tank: Tank, handles: dict[str, int], target_ne: flo
             action = f"FWD({cmd:4.2f})"
             stopped_ticks = 0
 
-        print(f"  approach | NE={s['NE']:4.2f} NW={s['NW']:4.2f} EN={s['EN']:4.2f} d={dist_to_spot:4.2f} -> {action}")
+        print(f"  approach | NW={s['NW']:4.2f} NE={s['NE']:4.2f} EN={s['EN']:4.2f} -> {action}")
 
         if stopped_ticks >= 4:
             print(f"  -> Stopped opposite the {spot_label} spot!")
@@ -149,49 +146,42 @@ def step1_approach(clientID, tank: Tank, handles: dict[str, int], target_ne: flo
 # ---------------------------------------------------------------------------
 
 
-def _select_lateral_pair(s: dict[str, float], side_thresh: float) -> tuple[float, float]:
-    """Choose (left_dist, right_dist) for BayEntryFuzzyController centering."""
-    wn, en = s["WN"], s["EN"]
-
-    if wn < side_thresh and en < side_thresh:
-        return wn, en
-    # Emergency dodge only if one side is dangerously close to a flanking car
-    if wn < 0.55:
-        return wn, min(en, 1.0)
-    if en < 0.55:
-        return min(wn, 1.0), en
-    # Outside the bay, drive straight so bumper corners / wide front cones don't spin the tank
-    return 1.5, 1.5
-
-
 def enter_bay_fuzzy(
     clientID,
     tank: Tank,
     handles: dict[str, int],
     inside_dist: float,
-    side_thresh: float = 1.5,
-    wait_front_clear: bool = False,
-    wait_en_clear: bool = False,
+    clear_thresh: float,
+    side_thresh: float,
+    depth_mode: str,
+    overshoot_guard: bool,
     label: str = "bay",
 ):
     """
-    Drive into a gap between two flanking cars using BayEntryFuzzyController.
-    Uses active centering inside the bay, a 3-sample median filter on the rear-side
-    clearance to ignore wheel-well spikes, optional clearance checks for full depth,
-    and an overshoot guard for open-backed perpendicular bays.
+    Drive into a parking bay or gap using the multi-input BayEntryFuzzyController.
+    Uses a 3-sample median filter on the rear-side clearance to ignore wheel-well
+    spikes; all speed, full-depth stopping, overshoot protection, and lateral
+    centering decisions come directly from the FIS rules.
     """
-    print(f"  Entering {label} with BayEntryFuzzyController (inside_dist={inside_dist:.2f}m)...")
-    bay_ctrl = BayEntryFuzzyController(max_dist=MAX_DIST, inside_dist=inside_dist)
+    print(
+        f"  Entering {label} with BayEntryFuzzyController "
+        f"(inside_dist={inside_dist:.2f}m, clear_thresh={clear_thresh:.2f}m)..."
+    )
+    bay_ctrl = BayEntryFuzzyController(
+        max_dist=MAX_DIST,
+        inside_dist=inside_dist,
+        clear_thresh=clear_thresh,
+        side_thresh=side_thresh,
+        overshoot_guard=overshoot_guard,
+    )
     rear_window: deque[float] = deque(maxlen=3)
-    entered_bay = False
+    depth_window: deque[float] = deque(maxlen=5)
     stopped_ticks = 0
 
     t0 = time.time()
-    while time.time() - t0 < 20.0:
+    while time.time() - t0 < 25.0:
         s = read_sensors(clientID, handles)
-        front_side_dist = min(s["EN"], s["WN"])
 
-        # Combine ES and WS when both detect; fall back to whichever detects (ES in left bay)
         if s["ES"] < MAX_DIST and s["WS"] < MAX_DIST:
             raw_rear = 0.5 * (s["ES"] + s["WS"])
         else:
@@ -199,30 +189,22 @@ def enter_bay_fuzzy(
 
         rear_window.append(raw_rear)
         rear_side_dist = float(np.median(rear_window))
+        if depth_mode == "front":
+            depth_clearance = min(s["NE"], s["NW"])
+        else:
+            raw_rear_ref = min(s["SE"], s["SW"])
+            if raw_rear_ref < MAX_DIST:
+                depth_window.append(raw_rear_ref)
+            depth_clearance = float(np.median(depth_window)) if depth_window else 0.0
 
-        overshot = False
-        if front_side_dist < inside_dist + 0.25:
-            entered_bay = True
-        elif wait_front_clear and entered_bay and front_side_dist >= 2.5:
-            # Safety guard for open-backed perpendicular bay: nose exited -> force fuzzy STOP
-            rear_side_dist = 0.0
-            overshot = True
+        fwd, steer = bay_ctrl.compute(
+            wn_dist=s["WN"],
+            en_dist=s["EN"],
+            rear_side_dist=rear_side_dist,
+            depth_clearance=depth_clearance,
+        )
 
-        # Keep creeping slowly via FIS until the tank reaches full depth on the marked spot:
-        # - Left perpendicular bay: both front cones (NE & NW) clear the flanking cars' front bumpers.
-        # - Right parallel gap: front-right sensor (EN) clears the far-right edge of the lower car.
-        fis_rear_dist = rear_side_dist
-        if wait_front_clear and not overshot and rear_side_dist <= inside_dist + 0.15:
-            if not (s["NE"] >= 3.0 and s["NW"] >= 3.0):
-                fis_rear_dist = inside_dist + 0.25
-        elif wait_en_clear and rear_side_dist <= inside_dist + 0.15:
-            if s["EN"] < 2.0:
-                fis_rear_dist = inside_dist + 0.35
-
-        left_dist, right_dist = _select_lateral_pair(s, side_thresh=side_thresh)
-        fwd, steer = bay_ctrl.compute(left_dist, right_dist, front_side_dist, fis_rear_dist)
-
-        if fwd <= 0.35:
+        if fwd <= STOP_TOL:
             tank.stop()
             action = "STOP"
             stopped_ticks += 1
@@ -233,7 +215,8 @@ def enter_bay_fuzzy(
 
         print(
             f"  entry | NE={s['NE']:4.2f} NW={s['NW']:4.2f} WN={s['WN']:4.2f} "
-            f"EN={s['EN']:4.2f} ES={s['ES']:4.2f} WS={s['WS']:4.2f} rs={rear_side_dist:4.2f} -> {action}"
+            f"EN={s['EN']:4.2f} SE={s['SE']:4.2f} SW={s['SW']:4.2f} "
+            f"rs={rear_side_dist:4.2f} dc={depth_clearance:4.2f} -> {action}"
         )
 
         if stopped_ticks >= 4:
@@ -252,49 +235,39 @@ def enter_bay_fuzzy(
 
 def step2_turn_left(clientID, tank: Tank, handles: dict[str, int]):
     """
-    Step 2 (100% fuzzy): Turn left 90 deg into the left perpendicular bay using
-    TurnAlignFuzzyController.
-    - Sub-phase 2a: Rotate left until NE clears the right-side cars and EN opens
-      straight up the empty street (EN >= 3.5m).
-    - Sub-phase 2b: Align to exact 90 deg using (EN vs WN):
-        * Under-rotated (< 90 deg): EN open, WN sees left car  -> EN > WN -> TURN_L
-        * Exact 90 deg:             both EN & WN see open road -> EN == WN -> STOP
-        * Over-rotated (> 90 deg):  EN sees upper car, WN open -> EN < WN -> TURN_R
+    Step 2: Turn left 90 deg and align straight into the left perpendicular bay
+    using the 3-input LeftTurnFuzzyController(se_dist, en_dist, wn_dist).
     """
-    print("\n[Step 2] Turning left 90 deg into the bay with TurnAlignFuzzyController...")
-    turn_ctrl = TurnAlignFuzzyController()
-    cleared_right = False
-    ready_to_align = False
+    print("\n[Step 2] Turning left 90 deg into the bay with LeftTurnFuzzyController...")
+    turn_ctrl = LeftTurnFuzzyController(max_dist=MAX_DIST)
+    se_window: deque[float] = deque(maxlen=3)
+    en_window: deque[float] = deque(maxlen=3)
+    wn_window: deque[float] = deque(maxlen=3)
     aligned_ticks = 0
 
     t0 = time.time()
     while time.time() - t0 < 20.0:
         s = read_sensors(clientID, handles)
+        se_window.append(s["SE"])
+        en_window.append(s["EN"])
+        wn_window.append(s["WN"])
+        se_med = float(np.median(se_window))
+        en_med = float(np.median(en_window))
+        wn_med = float(np.median(wn_window))
 
-        if not ready_to_align:
-            if s["NE"] >= 3.5:
-                cleared_right = True
-            turn_cmd = turn_ctrl.compute(2.5, 0.0)
-            action, _ = apply_turn_cmd(tank, turn_cmd)
-            print(f"  sweep | {format_sensors(s)} -> {action}")
-            if cleared_right and s["EN"] >= 3.5:
-                ready_to_align = True
-                print("  -> EN opened up the street! Fine-aligning 90 deg (EN vs WN)...")
-        else:
-            # Clamp to 2.6m so the fuzzy output stays smooth (~1.25) and self-corrects both ways
-            en_c = min(s["EN"], 2.6)
-            wn_c = min(s["WN"], 2.6)
-            turn_cmd = turn_ctrl.compute(en_c, wn_c)
-            action, is_stopped = apply_turn_cmd(tank, turn_cmd)
-            aligned_ticks = aligned_ticks + 1 if (is_stopped and s["EN"] >= 3.5 and s["WN"] >= 3.5) else 0
-            print(
-                f"  align | EN={s['EN']:4.2f} WN={s['WN']:4.2f} NE={s['NE']:4.2f} "
-                f"NW={s['NW']:4.2f} (diff={en_c-wn_c:+5.2f}) -> {action}"
-            )
+        turn_cmd = turn_ctrl.compute(se_dist=se_med, en_dist=en_med, wn_dist=wn_med)
+        action, is_stopped = apply_turn_cmd(tank, turn_cmd)
+        aligned_ticks = aligned_ticks + 1 if is_stopped else 0
 
-            if aligned_ticks >= 3:
-                print("  -> Tank aligned 90 deg straight into the left bay!")
-                break
+        diff = min(en_med, turn_ctrl.side_cap) - min(wn_med, turn_ctrl.side_cap)
+        print(
+            f"  turn_L | SE={se_med:4.2f} EN={en_med:4.2f} WN={wn_med:4.2f} "
+            f"NE={s['NE']:4.2f} NW={s['NW']:4.2f} (diff={diff:+5.2f}) -> {action}"
+        )
+
+        if aligned_ticks >= 3:
+            print("  -> Tank aligned 90 deg straight into the left bay!")
+            break
 
         time.sleep(0.1)
 
@@ -308,7 +281,15 @@ def park_left(clientID, tank: Tank, handles: dict[str, int]):
     step2_turn_left(clientID, tank, handles)
     print("\n[Step 3] Entering and centering inside the left bay...")
     enter_bay_fuzzy(
-        clientID, tank, handles, inside_dist=0.68, side_thresh=1.15, wait_front_clear=True, label="left bay"
+        clientID,
+        tank,
+        handles,
+        inside_dist=0.68,
+        clear_thresh=3.0,
+        side_thresh=1.15,
+        depth_mode="front",
+        overshoot_guard=True,
+        label="left bay",
     )
     print("\nDone! Tank parked in the left perpendicular spot.")
 
@@ -320,35 +301,28 @@ def park_left(clientID, tank: Tank, handles: dict[str, int]):
 
 def step2_enter_right_gap(clientID, tank: Tank, handles: dict[str, int]):
     """
-    Step 2 (100% fuzzy): Turn right ~90 deg into the right parallel gap using
-    TurnAlignFuzzyController (wait until NW sweeps past the upper-right car R3
-    and opens back into the East gap: NW < 2.2 then NW >= 3.5), then drive into
-    the gap with BayEntryFuzzyController.
+    Step 2: Turn right ~90 deg into the right parallel gap using the 2-input
+    RightTurnFuzzyController(es_dist, nw_dist), then drive into the gap with
+    BayEntryFuzzyController.
     """
-    print("\n[Step 2] Turning right 90 deg and entering the right parallel gap...")
-    turn_ctrl = TurnAlignFuzzyController()
-    saw_nw_car = False
-    facing_gap = False
+    print("\n[Step 2] Turning right 90 deg with RightTurnFuzzyController...")
+    turn_ctrl = RightTurnFuzzyController(max_dist=MAX_DIST)
+    es_window: deque[float] = deque(maxlen=3)
     aligned_ticks = 0
 
     t0 = time.time()
     while time.time() - t0 < 20.0:
         s = read_sensors(clientID, handles)
+        es_window.append(s["ES"])
+        es_med = float(np.median(es_window))
 
-        if not facing_gap:
-            if s["NW"] < 2.2:
-                saw_nw_car = True
-            if saw_nw_car and s["NW"] >= 3.5:
-                facing_gap = True
-            turn_cmd = turn_ctrl.compute(0.0, 0.0) if facing_gap else turn_ctrl.compute(0.0, 2.5)
-        else:
-            turn_cmd = turn_ctrl.compute(0.0, 0.0)
-
+        turn_cmd = turn_ctrl.compute(es_dist=es_med, nw_dist=s["NW"])
         action, is_stopped = apply_turn_cmd(tank, turn_cmd)
-        aligned_ticks = aligned_ticks + 1 if (facing_gap and is_stopped) else 0
+        aligned_ticks = aligned_ticks + 1 if is_stopped else 0
+
         print(
-            f"  turn_R | NE={s['NE']:4.2f} NW={s['NW']:4.2f} WN={s['WN']:4.2f} "
-            f"EN={s['EN']:4.2f} ES={s['ES']:4.2f} -> {action}"
+            f"  turn_R | ES={es_med:4.2f} NW={s['NW']:4.2f} NE={s['NE']:4.2f} "
+            f"WN={s['WN']:4.2f} EN={s['EN']:4.2f} -> {action}"
         )
 
         if aligned_ticks >= 3:
@@ -360,61 +334,64 @@ def step2_enter_right_gap(clientID, tank: Tank, handles: dict[str, int]):
     tank.stop()
     time.sleep(0.3)
 
-    # Drive straight East into the wide (3m) right gap until EN clears the far-right edge of the lower car
     enter_bay_fuzzy(
-        clientID, tank, handles, inside_dist=0.95, side_thresh=0.0, wait_en_clear=True, label="right gap"
+        clientID,
+        tank,
+        handles,
+        inside_dist=0.95,
+        clear_thresh=3.36,
+        side_thresh=0.55,
+        depth_mode="rear_ref",
+        overshoot_guard=False,
+        label="right gap",
     )
 
 
 def step3_align_parallel(clientID, tank: Tank, handles: dict[str, int]):
     """
-    Step 3 (100% fuzzy): Rotate left ~90 deg to align parallel with the road
-    (TurnAlignFuzzyController), then center longitudinally between the front
-    and rear cars (ParallelAlignFuzzyController).
+    Step 3: Rotate left ~90 deg to align parallel with the lane using the 3-input
+    ParallelHeadingFuzzyController(NE, NW, min(SE, SW)), then center longitudinally
+    between the front and rear cars using ParallelAlignFuzzyController.
     """
     print("\n[Step 3] Aligning parallel and centering in the right spot...")
-    turn_ctrl = TurnAlignFuzzyController()
+    heading_ctrl = ParallelHeadingFuzzyController(max_dist=MAX_DIST)
     align_ctrl = ParallelAlignFuzzyController()
 
-    # 3a: Turn left in place until facing North between front car R3 (NE & NW) and rear car R2 (SE)
-    facing_cars = False
+    # 3a: Rotate left and straighten heading between front car (R3) and rear car (R2)
     aligned_ticks = 0
     t0 = time.time()
     while time.time() - t0 < 20.0:
         s = read_sensors(clientID, handles)
+        turn_cmd = heading_ctrl.compute(
+            ne_dist=s["NE"], nw_dist=s["NW"], se_dist=s["SE"], sw_dist=s["SW"]
+        )
+        action, is_stopped = apply_turn_cmd(tank, turn_cmd)
+        aligned_ticks = aligned_ticks + 1 if is_stopped else 0
 
-        if not facing_cars:
-            turn_cmd = turn_ctrl.compute(2.5, 0.0)
-            action, _ = apply_turn_cmd(tank, turn_cmd)
-            print(f"  turn_L | {format_sensors(s)} -> {action}")
-            if s["NE"] < 2.4 and s["NW"] < 2.4 and s["SE"] < 2.2:
-                facing_cars = True
-                print("  -> Front and rear cars detected! Straightening heading...")
-        else:
-            turn_cmd = turn_ctrl.compute(s["NE"], s["NW"])
-            action, is_stopped = apply_turn_cmd(tank, turn_cmd, stop_tol=0.65)
-            aligned_ticks = aligned_ticks + 1 if is_stopped else 0
-            print(f"  head   | NE={s['NE']:4.2f} NW={s['NW']:4.2f} SE={s['SE']:4.2f} SW={s['SW']:4.2f} -> {action}")
+        print(
+            f"  head   | NE={s['NE']:4.2f} NW={s['NW']:4.2f} SE={s['SE']:4.2f} "
+            f"SW={s['SW']:4.2f} (diff={s['NE'] - s['NW']:+5.2f}) -> {action}"
+        )
 
-            if aligned_ticks >= 3:
-                print("  -> Tank aligned parallel to the lane!")
-                break
+        if aligned_ticks >= 3:
+            print("  -> Tank aligned parallel to the lane!")
+            break
 
         time.sleep(0.1)
 
     tank.stop()
     time.sleep(0.3)
 
-    # 3b: Center longitudinally between front car (NE/NW) and rear car (SE)
+    # 3b: Center longitudinally between front car (NE/NW) and rear car (SE/SW)
     stopped_ticks = 0
     t0 = time.time()
     while time.time() - t0 < 15.0:
         s = read_sensors(clientID, handles)
         front_dist = min(s["NE"], s["NW"])
-        rear_dist = s["SE"] if s["SE"] < MAX_DIST else min(s["SE"], s["SW"])
+        rear_dist = min(s["SE"], s["SW"])
         cmd = align_ctrl.compute(front_dist, rear_dist)
 
-        if abs(cmd) <= 0.72:
+        if abs(cmd) <= STOP_TOL:
             tank.stop()
             action = "STOP"
             stopped_ticks += 1
@@ -427,7 +404,7 @@ def step3_align_parallel(clientID, tank: Tank, handles: dict[str, int]):
             action = f"BWD({abs(cmd):4.2f})"
             stopped_ticks = 0
 
-        print(f"  center | F={front_dist:4.2f} R={rear_dist:4.2f} (diff={front_dist-rear_dist:+5.2f}) -> {action}")
+        print(f"  center | F={front_dist:4.2f} R={rear_dist:4.2f} (diff={front_dist - rear_dist:+5.2f}) -> {action}")
 
         if stopped_ticks >= 3:
             print("\nDone! Tank parked in the right parallel spot.")
@@ -437,7 +414,7 @@ def step3_align_parallel(clientID, tank: Tank, handles: dict[str, int]):
 
 def park_right(clientID, tank: Tank, handles: dict[str, int]):
     """3-stage fuzzy parallel parking into the right marked spot."""
-    step1_approach(clientID, tank, handles, target_ne=1.32, spot_label="right parallel")
+    step1_approach(clientID, tank, handles, target_ne=1.22, spot_label="right parallel")
     step2_enter_right_gap(clientID, tank, handles)
     step3_align_parallel(clientID, tank, handles)
 
@@ -448,7 +425,7 @@ def park_right(clientID, tank: Tank, handles: dict[str, int]):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Exercise 2: 100% fuzzy parking controller for CoppeliaSim tank.")
+    parser = argparse.ArgumentParser(description="Exercise 2: Multi-input fuzzy parking controller for CoppeliaSim tank.")
     parser.add_argument(
         "--spot",
         choices=["left", "right"],
@@ -457,7 +434,8 @@ def main():
     )
     args = parser.parse_args()
 
-    tee = _TeeLogger(LOG_PATH)
+    log_path = os.path.join(EX2_DIR, f"logs_{args.spot}.md")
+    tee = _TeeLogger(log_path)
     sys.stdout = tee
     tank = None
     try:
@@ -466,7 +444,7 @@ def main():
         if clientID == -1:
             sys.exit("Could not connect to CoppeliaSim (make sure parking_tank.ttt is open and playing).")
 
-        print(f"Connected to CoppeliaSim! Target spot: {args.spot} (logging to {LOG_PATH})\n")
+        print(f"Connected to CoppeliaSim! Target spot: {args.spot} (logging to {log_path})\n")
 
         tank = Tank(clientID)
         handles = init_sensors(clientID)
