@@ -5,7 +5,6 @@ from skfuzzy import control as ctrl
 
 
 def _plot_vars(specs, save_path: str | None = None, show: bool = False):
-    """Helper to plot membership functions for a list of (variable, title) pairs."""
     import matplotlib.pyplot as plt
 
     fig, axes = plt.subplots(len(specs), 1, figsize=(9, 2.6 * len(specs)))
@@ -30,19 +29,6 @@ def _plot_vars(specs, save_path: str | None = None, show: bool = False):
 
 
 class ApproachFuzzyController:
-    """
-    2-input Mamdani FIS for approaching and stopping opposite a parking spot
-    directly from proximity sensor readings (no boolean gap-zone flag).
-
-    Inputs:
-        - nw_dist: front-left sensor NW [m] in [0.0, max_dist]
-                   (blocked by left-side cars before the gap, open once opposite the gap)
-        - ne_dist: front-right sensor NE [m] in [0.0, max_dist]
-                   (distance to the upper-right reference car)
-    Output:
-        - forward_speed: forward drive command in [-1.0, 5.5]
-    """
-
     def __init__(self, target_ne: float = 1.48, max_dist: float = 5.0):
         self.target_ne = target_ne
         self.max_dist = max_dist
@@ -73,7 +59,6 @@ class ApproachFuzzyController:
         self.sim = ctrl.ControlSystemSimulation(ctrl.ControlSystem(self.rules))
 
     def compute(self, nw_dist: float, ne_dist: float) -> float:
-        """Return forward drive command directly from NW and NE sensor readings [m]."""
         self.sim.input["nw_dist"] = float(np.clip(nw_dist, 0.0, self.max_dist))
         self.sim.input["ne_dist"] = float(np.clip(ne_dist, 0.0, self.max_dist))
         self.sim.compute()
@@ -92,25 +77,6 @@ class ApproachFuzzyController:
 
 
 class LeftTurnFuzzyController:
-    """
-    3-input Mamdani FIS for turning left 90 deg and aligning straight into the
-    left perpendicular bay directly from SE, EN, and WN proximity sensors
-    (unidirectional left turn to prevent limit-cycle oscillation while staying
-    robust to lateral lane drift during the in-place turn).
-
-    Inputs:
-        - se_dist: rear-right sensor SE [m] in [0.0, max_dist]
-                   (blocked by right-side cars during 0..65 deg sweep, open near 65..90 deg)
-        - en_dist: front-right side sensor EN [m] in [0.0, max_dist]
-                   (open down the street during 68..89 deg, detects upper flanking car at ~90 deg)
-        - side_diff: min(EN, 3.5) - min(WN, 3.5) [m] in [-3.5, 3.5]
-                     (positive while under-rotated as EN clears right-side cars; <= 0 once
-                      EN reaches the upper flanking car at ~90 deg)
-    Output:
-        - turn_cmd: in-place rotation speed in [-1.0, 4.0]
-                    (positive -> turn left, 0 -> stop)
-    """
-
     def __init__(self, max_dist: float = 5.0, side_cap: float = 3.5):
         self.max_dist = max_dist
         self.side_cap = side_cap
@@ -146,7 +112,6 @@ class LeftTurnFuzzyController:
         self.sim = ctrl.ControlSystemSimulation(ctrl.ControlSystem(self.rules))
 
     def compute(self, se_dist: float, en_dist: float, wn_dist: float) -> float:
-        """Return in-place left-turn command directly from SE, EN, and WN sensor readings [m]."""
         en_c = min(en_dist, self.side_cap)
         wn_c = min(wn_dist, self.side_cap)
         self.sim.input["se_dist"] = float(np.clip(se_dist, 0.0, self.max_dist))
@@ -172,20 +137,6 @@ class LeftTurnFuzzyController:
 
 
 class RightTurnFuzzyController:
-    """
-    2-input Mamdani FIS for turning right ~90 deg into the right parallel gap
-    directly from ES and NW proximity sensors (no boolean saw_nw_car flag or dummy inputs).
-
-    Inputs:
-        - es_dist: rear-right side sensor ES [m] in [0.0, max_dist]
-                   (blocked by lower-right car R2 during 0..55 deg, open down the street near -90 deg)
-        - nw_dist: front-left sensor NW [m] in [0.0, max_dist]
-                   (sweeps across upper-right car R3, then opens into the East gap at -90 deg)
-    Output:
-        - turn_cmd: in-place rotation speed in [-4.0, 1.0]
-                    (negative -> turn right, 0 -> stop)
-    """
-
     def __init__(self, max_dist: float = 5.0):
         self.max_dist = max_dist
         self.es_dist = ctrl.Antecedent(np.linspace(0.0, max_dist, 101), "es_dist")
@@ -213,7 +164,6 @@ class RightTurnFuzzyController:
         self.sim = ctrl.ControlSystemSimulation(ctrl.ControlSystem(self.rules))
 
     def compute(self, es_dist: float, nw_dist: float) -> float:
-        """Return in-place right-turn command directly from ES and NW readings [m]."""
         self.sim.input["es_dist"] = float(np.clip(es_dist, 0.0, self.max_dist))
         self.sim.input["nw_dist"] = float(np.clip(nw_dist, 0.0, self.max_dist))
         self.sim.compute()
@@ -232,27 +182,6 @@ class RightTurnFuzzyController:
 
 
 class BayEntryFuzzyController:
-    """
-    Multi-input Mamdani FIS for entering, centering, and stopping inside a parking bay
-    or parallel gap using distance sensors only (no faked rear distances or dummy lateral pairs).
-
-    Speed FIS Inputs:
-        - front_side_dist: min(EN, WN) [m] in [0.0, max_dist]
-        - rear_side_dist: rear side clearance [m] in [0.0, max_dist]
-        - depth_clearance: full-depth sensor clearance [m] in [0.0, max_dist]
-                           (min(NE, NW) for left bay, EN for right gap)
-    Speed FIS Output:
-        - forward_speed: forward drive command in [-1.0, 4.0]
-
-    Steer FIS Inputs:
-        - side_diff: WN - EN [m] in [-2.5, 2.5]
-        - min_side: min(WN, EN) [m] in [0.0, max_dist] (emergency proximity guard)
-        - max_side: max(WN, EN) [m] in [0.0, max_dist] (activates centering only inside bay)
-    Steer FIS Output:
-        - steer: differential steering command in [-1.1, 1.1]
-                 (positive -> steer left, negative -> steer right)
-    """
-
     def __init__(
         self,
         max_dist: float = 5.0,
@@ -369,7 +298,6 @@ class BayEntryFuzzyController:
     def compute(
         self, wn_dist: float, en_dist: float, rear_side_dist: float, depth_clearance: float
     ) -> tuple[float, float]:
-        """Return (forward_speed, steer) directly from proximity sensor measurements."""
         front_side_dist = min(wn_dist, en_dist)
         self.speed_sim.input["front_side_dist"] = float(np.clip(front_side_dist, 0.0, self.max_dist))
         self.speed_sim.input["rear_side_dist"] = float(np.clip(rear_side_dist, 0.0, self.max_dist))
@@ -402,19 +330,6 @@ class BayEntryFuzzyController:
 
 
 class ParallelHeadingFuzzyController:
-    """
-    3-input Mamdani FIS for rotating left ~90 deg inside the right parallel gap
-    to align parallel with the lane between the front car (R3) and rear car (R2).
-
-    Inputs:
-        - front_max: max(NE, NW) [m] in [0.0, max_dist]
-        - rear_min: min(SE, SW) [m] in [0.0, max_dist]
-        - front_diff: NE - NW [m] in [-2.5, 2.5]
-    Output:
-        - turn_cmd: in-place rotation speed in [-4.0, 4.0]
-                    (positive -> turn left, negative -> turn right)
-    """
-
     def __init__(self, max_dist: float = 5.0):
         self.max_dist = max_dist
         self.front_max = ctrl.Antecedent(np.linspace(0.0, max_dist, 101), "front_max")
@@ -453,7 +368,6 @@ class ParallelHeadingFuzzyController:
         self.sim = ctrl.ControlSystemSimulation(ctrl.ControlSystem(self.rules))
 
     def compute(self, ne_dist: float, nw_dist: float, se_dist: float, sw_dist: float) -> float:
-        """Return in-place rotation command from NE, NW, SE, and SW sensor readings [m]."""
         self.sim.input["front_max"] = float(np.clip(max(ne_dist, nw_dist), 0.0, self.max_dist))
         self.sim.input["rear_min"] = float(np.clip(min(se_dist, sw_dist), 0.0, self.max_dist))
         self.sim.input["front_diff"] = float(np.clip(ne_dist - nw_dist, -2.5, 2.5))
@@ -474,17 +388,6 @@ class ParallelHeadingFuzzyController:
 
 
 class ParallelAlignFuzzyController:
-    """
-    Mamdani FIS for centering a tank longitudinally between a front car
-    and a rear car inside a parallel parking spot.
-
-    Input:
-        - fb_diff: front_dist - rear_dist [m] in [-2.5, 2.5]
-    Output:
-        - move_cmd: longitudinal drive command in [-4.0, 4.0]
-                    (positive -> forward, negative -> backward)
-    """
-
     def __init__(self):
         self.fb_diff = ctrl.Antecedent(np.linspace(-2.5, 2.5, 251), "fb_diff")
         self.move_cmd = ctrl.Consequent(np.linspace(-4.0, 4.0, 161), "move_cmd")
@@ -512,7 +415,6 @@ class ParallelAlignFuzzyController:
         self.sim = ctrl.ControlSystemSimulation(ctrl.ControlSystem(self.rules))
 
     def compute(self, front_dist: float, rear_dist: float) -> float:
-        """Return longitudinal drive command from front and rear distances [m]."""
         diff = float(np.clip(front_dist - rear_dist, -2.5, 2.5))
         self.sim.input["fb_diff"] = diff
         self.sim.compute()

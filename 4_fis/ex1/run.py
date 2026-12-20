@@ -3,7 +3,6 @@ import sys
 import time
 import numpy as np
 
-# Add ex1 directory (for fuzzy_controller) and fis directory (for vrep, tank, and remoteApi.dll)
 EX1_DIR = os.path.dirname(os.path.abspath(__file__))
 FIS_DIR = os.path.dirname(EX1_DIR)
 os.chdir(FIS_DIR)

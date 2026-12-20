@@ -16,7 +16,6 @@ def build_cnn(
     num_classes: int = NUM_CLASSES,
 ) -> keras.Model:
     """
-    Build a simple CNN for MNIST classification:
     Input(28, 28, 1) -> [Conv2D(ReLU, same) -> MaxPooling2D(2x2)]* -> Flatten -> Dense(ReLU) -> Dropout -> Dense(10, Softmax)
     """
     model = keras.Sequential(name="mnist_cnn")
@@ -48,7 +47,6 @@ def train_cnn(
     patience: int = 3,
     verbose: int = 1,
 ) -> keras.callbacks.History:
-    """Train the CNN with EarlyStopping on validation loss."""
     early_stopping = keras.callbacks.EarlyStopping(
         monitor="val_loss",
         patience=patience,
@@ -71,7 +69,6 @@ def evaluate_cnn(
     x_test: np.ndarray,
     y_test: np.ndarray,
 ) -> dict:
-    """Evaluate the trained CNN on the test set and compute confusion matrix and report."""
     test_loss, test_accuracy = model.evaluate(x_test, y_test, verbose=0)
     y_probs = model.predict(x_test, verbose=0)
     y_pred = np.argmax(y_probs, axis=1)

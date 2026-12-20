@@ -5,7 +5,6 @@ import sys
 import time
 import numpy as np
 
-# Add ex2 directory (for fuzzy_controller) and fis directory (for vrep, tank, and remoteApi.dll)
 EX2_DIR = os.path.dirname(os.path.abspath(__file__))
 FIS_DIR = os.path.dirname(EX2_DIR)
 os.chdir(FIS_DIR)
@@ -30,8 +29,6 @@ STOP_TOL = 0.35
 
 
 class _TeeLogger:
-    """Duplicate stdout to both the terminal and logs.md automatically."""
-
     def __init__(self, filepath: str):
         self._terminal = sys.stdout
         self._file = open(filepath, "w", encoding="utf-8")
@@ -50,7 +47,6 @@ class _TeeLogger:
 
 
 def init_sensors(clientID) -> dict[str, int]:
-    """Resolve handles for all 8 proximity sensors and start streaming mode."""
     handles = {}
     for name in SENSOR_NAMES:
         err, handle = vrep.simxGetObjectHandle(
@@ -65,7 +61,6 @@ def init_sensors(clientID) -> dict[str, int]:
 
 
 def read_sensors(clientID, handles: dict[str, int]) -> dict[str, float]:
-    """Read all 8 proximity sensors; return MAX_DIST when nothing is detected."""
     readings = {}
     for name, handle in handles.items():
         err, detected, point, _, _ = vrep.simxReadProximitySensor(
@@ -83,7 +78,6 @@ def format_sensors(s: dict[str, float]) -> str:
 
 
 def drive_differential(tank: Tank, forward: float, steer: float):
-    """Apply differential drive: positive steer turns left, negative steer turns right."""
     tank.go()
     tank.leftvelocity = forward - steer
     tank.rightvelocity = forward + steer
@@ -91,7 +85,6 @@ def drive_differential(tank: Tank, forward: float, steer: float):
 
 
 def apply_turn_cmd(tank: Tank, cmd: float, stop_tol: float = STOP_TOL) -> tuple[str, bool]:
-    """Execute an in-place rotation command from a fuzzy turn controller."""
     if abs(cmd) <= stop_tol:
         tank.stop()
         return "STOP", True
@@ -108,10 +101,6 @@ def apply_turn_cmd(tank: Tank, cmd: float, stop_tol: float = STOP_TOL) -> tuple[
 
 
 def step1_approach(clientID, tank: Tank, handles: dict[str, int], target_ne: float, spot_label: str):
-    """
-    Step 1: Drive forward and decelerate smoothly opposite the target spot using
-    the 2-input ApproachFuzzyController(nw_dist, ne_dist).
-    """
     print(f"[Step 1] Approaching the {spot_label} spot (target NE={target_ne:.2f}m)...")
     approach_ctrl = ApproachFuzzyController(target_ne=target_ne, max_dist=MAX_DIST)
     stopped_ticks = 0
@@ -157,12 +146,6 @@ def enter_bay_fuzzy(
     overshoot_guard: bool,
     label: str = "bay",
 ):
-    """
-    Drive into a parking bay or gap using the multi-input BayEntryFuzzyController.
-    Uses a 3-sample median filter on the rear-side clearance to ignore wheel-well
-    spikes; all speed, full-depth stopping, overshoot protection, and lateral
-    centering decisions come directly from the FIS rules.
-    """
     print(
         f"  Entering {label} with BayEntryFuzzyController "
         f"(inside_dist={inside_dist:.2f}m, clear_thresh={clear_thresh:.2f}m)..."
@@ -228,11 +211,6 @@ def enter_bay_fuzzy(
     time.sleep(0.3)
 
 
-# ---------------------------------------------------------------------------
-# LEFT SPOT (Perpendicular) — 3 Stages
-# ---------------------------------------------------------------------------
-
-
 def step2_turn_left(clientID, tank: Tank, handles: dict[str, int]):
     """
     Step 2: Turn left 90 deg and align straight into the left perpendicular bay
@@ -276,7 +254,6 @@ def step2_turn_left(clientID, tank: Tank, handles: dict[str, int]):
 
 
 def park_left(clientID, tank: Tank, handles: dict[str, int]):
-    """3-stage fuzzy perpendicular parking into the left marked spot."""
     step1_approach(clientID, tank, handles, target_ne=1.48, spot_label="left perpendicular")
     step2_turn_left(clientID, tank, handles)
     print("\n[Step 3] Entering and centering inside the left bay...")
@@ -300,11 +277,6 @@ def park_left(clientID, tank: Tank, handles: dict[str, int]):
 
 
 def step2_enter_right_gap(clientID, tank: Tank, handles: dict[str, int]):
-    """
-    Step 2: Turn right ~90 deg into the right parallel gap using the 2-input
-    RightTurnFuzzyController(es_dist, nw_dist), then drive into the gap with
-    BayEntryFuzzyController.
-    """
     print("\n[Step 2] Turning right 90 deg with RightTurnFuzzyController...")
     turn_ctrl = RightTurnFuzzyController(max_dist=MAX_DIST)
     es_window: deque[float] = deque(maxlen=3)
@@ -348,16 +320,11 @@ def step2_enter_right_gap(clientID, tank: Tank, handles: dict[str, int]):
 
 
 def step3_align_parallel(clientID, tank: Tank, handles: dict[str, int]):
-    """
-    Step 3: Rotate left ~90 deg to align parallel with the lane using the 3-input
-    ParallelHeadingFuzzyController(NE, NW, min(SE, SW)), then center longitudinally
-    between the front and rear cars using ParallelAlignFuzzyController.
-    """
     print("\n[Step 3] Aligning parallel and centering in the right spot...")
     heading_ctrl = ParallelHeadingFuzzyController(max_dist=MAX_DIST)
     align_ctrl = ParallelAlignFuzzyController()
 
-    # 3a: Rotate left and straighten heading between front car (R3) and rear car (R2)
+    # 3a
     aligned_ticks = 0
     t0 = time.time()
     while time.time() - t0 < 20.0:
@@ -382,7 +349,7 @@ def step3_align_parallel(clientID, tank: Tank, handles: dict[str, int]):
     tank.stop()
     time.sleep(0.3)
 
-    # 3b: Center longitudinally between front car (NE/NW) and rear car (SE/SW)
+    # 3b
     stopped_ticks = 0
     t0 = time.time()
     while time.time() - t0 < 15.0:
@@ -413,15 +380,11 @@ def step3_align_parallel(clientID, tank: Tank, handles: dict[str, int]):
 
 
 def park_right(clientID, tank: Tank, handles: dict[str, int]):
-    """3-stage fuzzy parallel parking into the right marked spot."""
     step1_approach(clientID, tank, handles, target_ne=1.22, spot_label="right parallel")
     step2_enter_right_gap(clientID, tank, handles)
     step3_align_parallel(clientID, tank, handles)
 
 
-# ---------------------------------------------------------------------------
-# CLI Entry Point
-# ---------------------------------------------------------------------------
 
 
 def main():
